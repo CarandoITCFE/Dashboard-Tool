@@ -16,13 +16,27 @@ import re
 
 import pandas as pd
 import requests
+import streamlit as st
 from dotenv import load_dotenv
 
 load_dotenv()
 
-AIRTABLE_TOKEN = os.getenv("AIRTABLE_TOKEN")
-AIRTABLE_BASE_ID = os.getenv("AIRTABLE_BASE_ID")
-AIRTABLE_TABLE_ID = os.getenv("AIRTABLE_TABLE_ID")
+
+def get_config(name):
+    value = os.getenv(name)
+
+    if value:
+        return value
+
+    try:
+        return st.secrets[name]
+    except Exception:
+        return None
+
+
+AIRTABLE_TOKEN = get_config("AIRTABLE_TOKEN")
+AIRTABLE_BASE_ID = get_config("AIRTABLE_BASE_ID")
+AIRTABLE_TABLE_ID = get_config("AIRTABLE_TABLE_ID")
 
 API_URL = f"https://api.airtable.com/v0/{AIRTABLE_BASE_ID}/{AIRTABLE_TABLE_ID}"
 

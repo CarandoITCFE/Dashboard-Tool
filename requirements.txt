@@ -1,5 +1,7 @@
-streamlit>=1.36
+streamlit>=1.39
 pandas>=2.0
 plotly>=5.20
 requests>=2.31
 python-dotenv>=1.0
+sentence-transformers>=3.0
+numpy>=1.26

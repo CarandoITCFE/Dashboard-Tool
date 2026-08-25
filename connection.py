@@ -16,27 +16,13 @@ import re
 
 import pandas as pd
 import requests
-import streamlit as st
 from dotenv import load_dotenv
 
 load_dotenv()
 
-
-def get_config(name):
-    value = os.getenv(name)
-
-    if value:
-        return value
-
-    try:
-        return st.secrets[name]
-    except Exception:
-        return None
-
-
-AIRTABLE_TOKEN = get_config("AIRTABLE_TOKEN")
-AIRTABLE_BASE_ID = get_config("AIRTABLE_BASE_ID")
-AIRTABLE_TABLE_ID = get_config("AIRTABLE_TABLE_ID")
+AIRTABLE_TOKEN = os.getenv("AIRTABLE_TOKEN")
+AIRTABLE_BASE_ID = os.getenv("AIRTABLE_BASE_ID")
+AIRTABLE_TABLE_ID = os.getenv("AIRTABLE_TABLE_ID")
 
 API_URL = f"https://api.airtable.com/v0/{AIRTABLE_BASE_ID}/{AIRTABLE_TABLE_ID}"
 
@@ -192,7 +178,19 @@ def records_to_dataframe(records: list[dict]) -> pd.DataFrame:
             except (ValueError, AttributeError):
                 return 10**9  # 'Non specificato' in fondo
 
+        def _mese_abs(m: str):
+            """Indice assoluto del mese (anno*12+mese) per calcolare distanze."""
+            try:
+                nome, anno = str(m).split()
+                mese_num = mesi_it.get(nome.upper())
+                if mese_num is None:
+                    return float("nan")
+                return int(anno) * 12 + mese_num
+            except (ValueError, AttributeError):
+                return float("nan")
+
         df["_mese_order"] = df["Mese"].map(_mese_key)
+        df["_mese_abs"] = df["Mese"].map(_mese_abs)
 
     return df
 

@@ -40,8 +40,9 @@ pio.templates["fatti"] = go.layout.Template(
         plot_bgcolor="rgba(0,0,0,0)",
         colorway=CHART_PALETTE,
         margin=dict(l=10, r=10, t=48, b=10),
-        xaxis=dict(showgrid=False, linecolor=BORDER, ticks="outside", tickcolor=BORDER),
-        yaxis=dict(gridcolor=BORDER, griddash="dot", zeroline=False),
+        xaxis=dict(showgrid=False, linecolor=BORDER, ticks="outside", tickcolor=BORDER, fixedrange=True),
+        yaxis=dict(gridcolor=BORDER, griddash="dot", zeroline=False, fixedrange=True),
+        dragmode=False,
         legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
         hoverlabel=dict(font_family="Manrope, sans-serif"),
     )
@@ -110,17 +111,41 @@ st.markdown(
     }}
     .kpi-unit {{ font-size: 13px; color: {INK_SOFT}; font-weight: 500; }}
 
-    /* ---- filtri ---- */
+    /* ---- filtri: barra sticky e compatta ---- */
+    /* lo sticky funziona solo se nessun antenato taglia l'overflow */
+    [data-testid="stMainBlockContainer"], .block-container,
+    div[data-testid="stVerticalBlock"],
+    div[data-testid="stVerticalBlockBorderWrapper"] {{ overflow: visible !important; }}
+    /* Streamlit avvolge il container in un wrapper alto quanto il contenuto:
+       lo sticky va sul wrapper, non sul blocco interno con la classe st-key */
+    div[data-testid="stVerticalBlockBorderWrapper"]:has(.st-key-filterbar),
+    div[data-testid="stVerticalBlockBorderWrapper"]:has(div[class*="st-key-filterbar"]) {{
+        position: sticky !important; top: 0; z-index: 999;
+        background: {PAPER};
+        border-bottom: 1px solid {BORDER};
+        padding: 6px 8px 8px 8px; margin: 0 -8px;
+    }}
+    div[class*="st-key-filterbar"] [data-testid="stHorizontalBlock"] {{ gap: 8px; }}
+    div[class*="st-key-filterbar"] [data-testid="stVerticalBlock"] {{ gap: 4px; }}
+    div[class*="st-key-filterbar"] .filterbar-title {{
+        font-size: 10px; letter-spacing: .16em; text-transform: uppercase;
+        color: {INK_SOFT}; font-weight: 700; margin: 0 0 2px 0;
+    }}
     .stMultiSelect label {{
-        font-size: 11px !important; text-transform: uppercase; letter-spacing: .1em;
+        font-size: 10px !important; text-transform: uppercase; letter-spacing: .08em;
         font-weight: 700 !important; color: {INK_SOFT} !important;
+        margin-bottom: 0 !important; min-height: 0 !important;
     }}
     .stMultiSelect [data-baseweb="select"] > div {{
-        background: {SURFACE}; border-color: {BORDER}; border-radius: 8px;
-        font-size: 13px;
+        background: {SURFACE}; border-color: {BORDER}; border-radius: 6px;
+        font-size: 12px; min-height: 30px; max-height: 30px; overflow-y: auto;
     }}
     .stMultiSelect [data-baseweb="tag"] {{
-        background: {PRIMARY} !important; border-radius: 6px;
+        background: {PRIMARY} !important; border-radius: 4px;
+        height: 18px; font-size: 11px;
+    }}
+    div[class*="st-key-filterbar"] .stButton > button {{
+        padding: 4px 10px; font-size: 11px; min-height: 30px;
     }}
 
     /* ---- tabs ---- */
@@ -231,11 +256,8 @@ if df.empty:
     st.stop()
 
 # ===========================================================================
-# FILTRI ORIZZONTALI
+# FILTRI ORIZZONTALI (barra sticky compatta)
 # ===========================================================================
-section("Filtri", "Selezione vuota = tutte le voci. I filtri si combinano tra loro.")
-
-
 def sorted_options(frame: pd.DataFrame, col: str) -> list[str]:
     if col == "Mese" and "_mese_order" in frame.columns:
         return (
@@ -247,18 +269,32 @@ def sorted_options(frame: pd.DataFrame, col: str) -> list[str]:
     return sorted(frame[col].dropna().unique().tolist())
 
 
+def _reset_filters() -> None:
+    for name in FILTER_COLS:
+        st.session_state[f"filtro_{name}"] = []
+
+
 selections: dict[str, list[str]] = {}
-for row_cols in (FILTER_COLS[:5], FILTER_COLS[5:]):
-    st_cols = st.columns(len(row_cols))
-    for st_col, name in zip(st_cols, row_cols):
+filterbar = st.container(key="filterbar")
+with filterbar:
+    st.markdown('<div class="filterbar-title">Filtri · selezione vuota = tutte le voci</div>', unsafe_allow_html=True)
+    row1 = st.columns(5)
+    for st_col, name in zip(row1, FILTER_COLS[:5]):
         with st_col:
             selections[name] = st.multiselect(
-                name,
-                options=sorted_options(df, name),
-                default=[],
-                placeholder="Tutti",
-                key=f"filtro_{name}",
+                name, options=sorted_options(df, name), default=[],
+                placeholder="Tutti", key=f"filtro_{name}",
             )
+    row2 = st.columns([1, 1, 1, 1, 1])
+    for st_col, name in zip(row2[:4], FILTER_COLS[5:]):
+        with st_col:
+            selections[name] = st.multiselect(
+                name, options=sorted_options(df, name), default=[],
+                placeholder="Tutti", key=f"filtro_{name}",
+            )
+    with row2[4]:
+        st.markdown('<div style="height:18px"></div>', unsafe_allow_html=True)
+        st.button("✕ Azzera filtri", on_click=_reset_filters, use_container_width=True)
 
 fdf = df.copy()
 for name, chosen in selections.items():
@@ -354,6 +390,107 @@ with tab_leader:
 st.markdown("<br>", unsafe_allow_html=True)
 
 # ===========================================================================
+# MATRICE CATEGORIA × MESE (conteggio SKU)
+# ===========================================================================
+section(
+    "Matrice Categoria × Mese",
+    "Numero di SKU (prestazioni) per ogni combinazione: le celle più scure indicano più SKU, "
+    "il trattino indica assenza. La colonna \u201cMesi presenti\u201d mostra la copertura di ogni categoria.",
+)
+
+
+def category_month_matrix(frame: pd.DataFrame) -> pd.DataFrame:
+    """Tabella a doppia entrata: righe Categoria, colonne Mese, valori = n. SKU."""
+    mesi_ordinati = (
+        frame[["Mese", "_mese_order"]]
+        .drop_duplicates()
+        .sort_values("_mese_order")["Mese"]
+        .tolist()
+    )
+    pivot = frame.pivot_table(
+        index="Categoria",
+        columns="Mese",
+        values="_record_id",
+        aggfunc="count",
+        fill_value=0,
+    ).reindex(columns=mesi_ordinati, fill_value=0)
+
+    pivot["Mesi presenti"] = (pivot[mesi_ordinati] > 0).sum(axis=1)
+    pivot["Totale"] = pivot[mesi_ordinati].sum(axis=1)
+    pivot = pivot.sort_values("Totale", ascending=False)
+
+    totale_row = pivot[mesi_ordinati].sum().to_frame().T
+    totale_row.index = ["TOTALE"]
+    totale_row["Mesi presenti"] = (totale_row[mesi_ordinati] > 0).sum(axis=1)
+    totale_row["Totale"] = totale_row[mesi_ordinati].sum(axis=1)
+    return pd.concat([pivot, totale_row]), mesi_ordinati
+
+
+def style_matrix(matrix: pd.DataFrame, mesi: list[str]):
+    """Heatmap petrolio senza dipendenze extra: intensità proporzionale al valore."""
+    body = matrix.loc[matrix.index != "TOTALE", mesi]
+    vmax = max(int(body.to_numpy().max()), 1)
+
+    def cell_style(val, is_month_col: bool, is_total_row: bool):
+        if is_total_row:
+            return f"background-color: {INK}; color: white; font-weight: 700;"
+        if not is_month_col:
+            return f"background-color: {PAPER}; font-weight: 700;"
+        if val == 0:
+            return f"color: {BORDER};"
+        t = min(val / vmax, 1.0)
+        # interpolazione bianco -> petrolio (#155E63)
+        r = int(255 + (0x15 - 255) * t)
+        g = int(255 + (0x5E - 255) * t)
+        b = int(255 + (0x63 - 255) * t)
+        text = "white" if t > 0.55 else INK
+        return f"background-color: rgb({r},{g},{b}); color: {text}; font-weight: 600;"
+
+    def apply_styles(df_: pd.DataFrame) -> pd.DataFrame:
+        styles = pd.DataFrame("", index=df_.index, columns=df_.columns)
+        for row in df_.index:
+            for col in df_.columns:
+                styles.loc[row, col] = cell_style(
+                    df_.loc[row, col], col in mesi, row == "TOTALE"
+                )
+        return styles
+
+    return (
+        matrix.style.apply(apply_styles, axis=None)
+        .format(lambda v: "—" if v == 0 else f"{int(v)}")
+    )
+
+
+matrix, mesi_ordinati = category_month_matrix(fdf)
+st.dataframe(style_matrix(matrix, mesi_ordinati), use_container_width=True)
+
+n_cat = len(matrix) - 1
+sempre_presenti = matrix.loc[
+    (matrix.index != "TOTALE") & (matrix["Mesi presenti"] == len(mesi_ordinati))
+].index.tolist()
+if sempre_presenti:
+    st.markdown(
+        f'<div class="insight">Su {fmt_int(n_cat)} categorie, <b>{fmt_int(len(sempre_presenti))}</b> '
+        f"sono presenti in tutti i {fmt_int(len(mesi_ordinati))} mesi in vista: "
+        f"{', '.join(sempre_presenti)}.</div>",
+        unsafe_allow_html=True,
+    )
+else:
+    st.markdown(
+        f'<div class="insight">Nessuna delle {fmt_int(n_cat)} categorie è presente in tutti '
+        f"i {fmt_int(len(mesi_ordinati))} mesi in vista.</div>",
+        unsafe_allow_html=True,
+    )
+st.download_button(
+    "Scarica matrice Categoria × Mese",
+    data=matrix.to_csv().encode("utf-8"),
+    file_name="matrice_categoria_mese.csv",
+    mime="text/csv",
+)
+
+st.markdown("<br>", unsafe_allow_html=True)
+
+# ===========================================================================
 # ANALISI DIMENSIONALI
 # ===========================================================================
 section("Analisi per dimensione", "Composizione delle prestazioni e Valore del Venduto per le leve commerciali principali.")
@@ -426,6 +563,113 @@ for col_name, nice_title in ANALYSIS_TITLES.items():
 st.markdown("<br>", unsafe_allow_html=True)
 
 # ===========================================================================
+# CONTROLLO SOVRAPPOSIZIONI (similarità semantica)
+# ===========================================================================
+section(
+    "Controllo sovrapposizioni",
+    "Rileva articoli uguali o simili proposti nei mesi precedenti "
+    "(es. \u201cborraccia gatto\u201d vs \u201cborraccia sport\u201d, ma anche sinonimi). "
+    "Il confronto usa embeddings AI multilingua e considera l'intera tabella, non solo i record filtrati.",
+)
+
+c_win, c_thr, c_same, c_info = st.columns([1, 1, 0.9, 1.4], vertical_alignment="center")
+with c_win:
+    window_months = st.slider(
+        "Finestra di controllo (mesi precedenti)", min_value=1, max_value=6, value=2,
+        key="overlap_window",
+    )
+with c_thr:
+    threshold_pct = st.slider(
+        "Soglia di similarità (%)", min_value=50, max_value=95, value=75, step=5,
+        key="overlap_threshold",
+        help="Più alta = solo articoli quasi identici. Più bassa = anche somiglianze generiche.",
+    )
+with c_same:
+    include_same_month = st.toggle(
+        "Includi stesso mese", value=True, key="overlap_same_month",
+        help="Segnala anche articoli uguali o simili proposti nello stesso mese.",
+    )
+with c_info:
+    st.caption(
+        "Il primo avvio scarica il modello di embeddings (~120 MB), poi tutto gira in locale. "
+        "Ogni articolo è confrontato con quelli dei mesi precedenti nella finestra scelta"
+        " e, se attivo, con quelli dello stesso mese."
+    )
+
+
+@st.cache_resource(show_spinner="Caricamento modello di similarità…")
+def _load_similarity_module():
+    from similarity import build_item_text, embed_texts, find_conflicts  # import pigro
+
+    return build_item_text, embed_texts, find_conflicts
+
+
+@st.cache_data(show_spinner="Calcolo embeddings degli articoli…")
+def _compute_embeddings(texts: tuple[str, ...]):
+    _, embed_texts, _ = _load_similarity_module()
+    return embed_texts(list(texts))
+
+
+try:
+    build_item_text, _, find_conflicts = _load_similarity_module()
+
+    sim_df = df.copy()
+    sim_df["_item_text"] = sim_df.apply(build_item_text, axis=1)
+    embeddings = _compute_embeddings(tuple(sim_df["_item_text"].tolist()))
+
+    conflicts = find_conflicts(
+        sim_df, embeddings,
+        window_months=window_months,
+        threshold=threshold_pct / 100,
+        include_same_month=include_same_month,
+    )
+
+    n_senza_testo = int((sim_df["_item_text"].str.len() == 0).sum())
+    if conflicts.empty:
+        st.success(
+            f"Nessuna sovrapposizione trovata con i parametri attuali "
+            f"(finestra {window_months} mesi, soglia {threshold_pct}%"
+            + (", stesso mese incluso" if include_same_month else "")
+            + ")."
+            + (f" {fmt_int(n_senza_testo)} prestazioni senza descrizione sono state escluse dal controllo." if n_senza_testo else "")
+        )
+    else:
+        n_articoli = conflicts["_record_id"].nunique()
+        n_same = int((conflicts["Tipo"] == "Stesso mese").sum())
+        n_prev = int((conflicts["Tipo"] == "Mese precedente").sum())
+        st.markdown(
+            f'<div class="insight">Trovate <b>{fmt_int(len(conflicts))} sovrapposizioni</b> '
+            f"({fmt_int(n_same)} nello stesso mese, {fmt_int(n_prev)} rispetto ai mesi precedenti) "
+            f"che coinvolgono {fmt_int(n_articoli)} articoli, con similarità ≥ {threshold_pct}%.</div>",
+            unsafe_allow_html=True,
+        )
+        st.dataframe(
+            conflicts.drop(columns=["_record_id"]),
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+                "Similarità": st.column_config.ProgressColumn(
+                    "Similarità", format="%.1f%%", min_value=0, max_value=100
+                ),
+            },
+        )
+        st.download_button(
+            "Scarica report sovrapposizioni",
+            data=conflicts.drop(columns=["_record_id"]).to_csv(index=False).encode("utf-8"),
+            file_name="sovrapposizioni.csv",
+            mime="text/csv",
+        )
+except ImportError:
+    st.warning(
+        "Per il controllo sovrapposizioni serve la libreria `sentence-transformers`. "
+        "Installala con: `pip install sentence-transformers` e riavvia l'app."
+    )
+except Exception as exc:  # noqa: BLE001
+    st.error(f"Controllo sovrapposizioni non disponibile: {exc}")
+
+st.markdown("<br>", unsafe_allow_html=True)
+
+# ===========================================================================
 # DETTAGLIO
 # ===========================================================================
 section("Dettaglio prestazioni")
@@ -452,6 +696,3 @@ with st.expander(f"Elenco completo ({fmt_int(len(fdf))} prestazioni filtrate)"):
         file_name="fatti_draft_filtrato.csv",
         mime="text/csv",
     )
-
-
-    

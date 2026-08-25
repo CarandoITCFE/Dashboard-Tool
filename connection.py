@@ -51,6 +51,9 @@ ANALYSIS_COLS = [
     "Ruolo del prodotto per l'Insegna",
 ]
 
+# Altre dimensioni categoriche da pulire (gerarchia: Settore>Reparto>Categoria>Subcategoria)
+EXTRA_CATEGORICAL = ["SubCategoria"]
+
 CURRENCY_COLS = ["Fatturato", "Prezzo Vendita"]
 PERCENT_COLS = ["Margine Obj"]
 NUMERIC_COLS = [
@@ -153,7 +156,7 @@ def records_to_dataframe(records: list[dict]) -> pd.DataFrame:
             df[col] = pd.to_numeric(df[col], errors="coerce")
 
     # Dimensioni categoriche: stringhe pulite, i vuoti diventano etichetta unica
-    for col in set(FILTER_COLS + ANALYSIS_COLS):
+    for col in set(FILTER_COLS + ANALYSIS_COLS + EXTRA_CATEGORICAL):
         if col not in df.columns:
             df[col] = MISSING_LABEL  # campo assente in Airtable
         df[col] = (

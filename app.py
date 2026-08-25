@@ -13,6 +13,7 @@ import plotly.express as px
 import plotly.graph_objects as go
 import plotly.io as pio
 import streamlit as st
+import streamlit.components.v1 as components
 
 from connection import ANALYSIS_COLS, FILTER_COLS, MISSING_LABEL, load_data
 
@@ -301,6 +302,42 @@ for name, chosen in selections.items():
     if chosen:
         fdf = fdf[fdf[name].isin(chosen)]
 
+# --- Sticky via JavaScript: individua la barra nel DOM reale e la aggancia in alto.
+# Robusto rispetto a versione di Streamlit e struttura dei wrapper interni.
+components.html(
+    """
+    <script>
+    const doc = window.parent.document;
+    function applySticky() {
+        const inner = doc.querySelector('[class*="st-key-filterbar"]');
+        if (!inner) return;
+        // il nodo da rendere sticky è il wrapper più esterno del container
+        const wrapper = inner.closest('[data-testid="stVerticalBlockBorderWrapper"]') || inner;
+        if (wrapper.dataset.stickyApplied !== "1") {
+            wrapper.style.position = "sticky";
+            wrapper.style.top = "0px";
+            wrapper.style.zIndex = "999";
+            wrapper.style.background = "#FAFAF7";
+            wrapper.style.borderBottom = "1px solid #E7E4DC";
+            wrapper.dataset.stickyApplied = "1";
+        }
+        // nessun antenato deve tagliare l'overflow, altrimenti lo sticky si spegne
+        let node = wrapper.parentElement;
+        while (node && node.tagName !== "SECTION" && node !== doc.body) {
+            const ov = window.parent.getComputedStyle(node).overflow;
+            if (ov !== "visible") node.style.overflow = "visible";
+            node = node.parentElement;
+        }
+    }
+    applySticky();
+    // Streamlit ridisegna il DOM a ogni interazione: riapplica quando serve
+    const obs = new MutationObserver(() => applySticky());
+    obs.observe(doc.body, { childList: true, subtree: true });
+    </script>
+    """,
+    height=0,
+)
+
 active = sum(1 for v in selections.values() if v)
 if fdf.empty:
     st.warning("Nessuna prestazione corrisponde ai filtri selezionati. Rimuovi qualche filtro per ampliare la selezione.")
@@ -379,9 +416,13 @@ def show_metric_block(frame: pd.DataFrame, dim: str) -> None:
         st.plotly_chart(chart, use_container_width=True, config=PLOTLY_CONFIG)
 
 
-tab_cat, tab_tipo, tab_leader = st.tabs(["Categoria", "Tipo Offerta", "Offer Leader"])
+tab_cat, tab_subcat, tab_tipo, tab_leader = st.tabs(
+    ["Categoria", "SubCategoria", "Tipo Offerta", "Offer Leader"]
+)
 with tab_cat:
     show_metric_block(fdf, "Categoria")
+with tab_subcat:
+    show_metric_block(fdf, "SubCategoria")
 with tab_tipo:
     show_metric_block(fdf, "Tipo Offerta")
 with tab_leader:
@@ -666,6 +707,97 @@ except ImportError:
     )
 except Exception as exc:  # noqa: BLE001
     st.error(f"Controllo sovrapposizioni non disponibile: {exc}")
+
+st.markdown("<br>", unsafe_allow_html=True)
+
+# ===========================================================================
+# RIPETIZIONE SUBCATEGORIE NEI MESI RECENTI
+# ===========================================================================
+section(
+    "Ripetizione subcategorie",
+    "Controllo esatto (senza AI): segnala le subcategorie proposte in un mese che erano già "
+    "presenti nei mesi immediatamente precedenti. Considera l'intera tabella, non i filtri attivi.",
+)
+
+c_swin, c_sinfo = st.columns([1, 3], vertical_alignment="center")
+with c_swin:
+    subcat_window = st.slider(
+        "Mesi precedenti da controllare", min_value=1, max_value=6, value=3,
+        key="subcat_window",
+    )
+with c_sinfo:
+    st.caption(
+        "Esempio: con finestra 3, una SubCategoria proposta a MAG viene segnalata se era "
+        "già in offerta a FEB, MAR o APR. Le prestazioni senza SubCategoria sono escluse."
+    )
+
+
+def subcat_repetitions(frame: pd.DataFrame, window: int) -> pd.DataFrame:
+    """Coppie (SubCategoria, mese) che ripetono la stessa SubCategoria di mesi precedenti."""
+    base = frame[(frame["SubCategoria"] != MISSING_LABEL) & frame["_mese_abs"].notna()]
+    if base.empty:
+        return pd.DataFrame()
+    per_mese = (
+        base.groupby(["SubCategoria", "Mese", "_mese_abs"])
+        .agg(SKU=("_record_id", "count"), Venduto=("Valore del venduto", "sum"))
+        .reset_index()
+    )
+    rows = []
+    for subcat, grp in per_mese.groupby("SubCategoria"):
+        grp = grp.sort_values("_mese_abs")
+        for _, cur in grp.iterrows():
+            prev = grp[
+                (grp["_mese_abs"] < cur["_mese_abs"])
+                & (grp["_mese_abs"] >= cur["_mese_abs"] - window)
+            ]
+            if not prev.empty:
+                rows.append(
+                    {
+                        "SubCategoria": subcat,
+                        "Mese": cur["Mese"],
+                        "SKU nel mese": int(cur["SKU"]),
+                        "Già presente in": ", ".join(prev["Mese"].tolist()),
+                        "SKU nei mesi precedenti": int(prev["SKU"].sum()),
+                        "Mesi ripetuti": len(prev),
+                    }
+                )
+    if not rows:
+        return pd.DataFrame()
+    return pd.DataFrame(rows).sort_values(
+        ["Mesi ripetuti", "SKU nel mese"], ascending=False
+    ).reset_index(drop=True)
+
+
+rep = subcat_repetitions(df, subcat_window)
+n_subcat_note = int((df["SubCategoria"] == MISSING_LABEL).sum())
+if rep.empty:
+    st.success(
+        f"Nessuna SubCategoria si ripete rispetto ai {subcat_window} mesi precedenti."
+        + (f" ({fmt_int(n_subcat_note)} prestazioni senza SubCategoria escluse dal controllo.)" if n_subcat_note else "")
+    )
+else:
+    st.markdown(
+        f'<div class="insight"><b>{fmt_int(rep["SubCategoria"].nunique())} subcategorie</b> '
+        f"si ripetono rispetto ai {subcat_window} mesi precedenti, "
+        f"per un totale di {fmt_int(len(rep))} occorrenze mese-su-mese.</div>",
+        unsafe_allow_html=True,
+    )
+    st.dataframe(
+        rep,
+        use_container_width=True,
+        hide_index=True,
+        column_config={
+            "SKU nel mese": st.column_config.NumberColumn(format="%d"),
+            "SKU nei mesi precedenti": st.column_config.NumberColumn(format="%d"),
+            "Mesi ripetuti": st.column_config.NumberColumn(format="%d"),
+        },
+    )
+    st.download_button(
+        "Scarica report ripetizioni subcategorie",
+        data=rep.to_csv(index=False).encode("utf-8"),
+        file_name="ripetizioni_subcategorie.csv",
+        mime="text/csv",
+    )
 
 st.markdown("<br>", unsafe_allow_html=True)
 

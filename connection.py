@@ -52,7 +52,7 @@ ANALYSIS_COLS = [
 ]
 
 # Altre dimensioni categoriche da pulire (gerarchia: Settore>Reparto>Categoria>Subcategoria)
-EXTRA_CATEGORICAL = ["SubCategoria"]
+EXTRA_CATEGORICAL = ["Subcategoria"]
 
 CURRENCY_COLS = ["Fatturato", "Prezzo Vendita"]
 PERCENT_COLS = ["Margine Obj"]
@@ -144,6 +144,27 @@ def records_to_dataframe(records: list[dict]) -> pd.DataFrame:
     if df.empty:
         return df
 
+    # ------------------------------------------------------------------
+    # Risoluzione tollerante dei nomi colonna: se il campo Airtable
+    # differisce solo per maiuscole/spazi/punteggiatura dal nome atteso
+    # (es. "Sub Categoria" vs "Subcategoria"), viene rinominato.
+    # ------------------------------------------------------------------
+    def _norm(name: str) -> str:
+        return re.sub(r"[^a-z0-9]", "", str(name).lower())
+
+    expected = set(FILTER_COLS + ANALYSIS_COLS + EXTRA_CATEGORICAL)
+    norm_to_actual = {}
+    for c in df.columns:
+        norm_to_actual.setdefault(_norm(c), c)
+    renames = {}
+    for col in expected:
+        if col not in df.columns:
+            actual = norm_to_actual.get(_norm(col))
+            if actual and actual not in expected:
+                renames[actual] = col
+    if renames:
+        df = df.rename(columns=renames)
+
     # Valute e percentuali -> float
     for col in CURRENCY_COLS:
         if col in df.columns:
@@ -201,6 +222,29 @@ def records_to_dataframe(records: list[dict]) -> pd.DataFrame:
 def load_data() -> pd.DataFrame:
     """Entry point: scarica da Airtable e restituisce il DataFrame pulito."""
     return records_to_dataframe(fetch_records())
+
+
+def field_diagnostics(df: pd.DataFrame) -> pd.DataFrame:
+    """Per ogni colonna attesa: se è arrivata da Airtable e con quanti valori."""
+    expected = FILTER_COLS + ["Subcategoria"] + ANALYSIS_COLS
+    rows = []
+    for col in expected:
+        present = col in df.columns
+        valorizzati = 0
+        esempio = ""
+        if present:
+            non_missing = df[col][df[col] != MISSING_LABEL]
+            valorizzati = int(len(non_missing))
+            esempio = str(non_missing.iloc[0]) if valorizzati else ""
+        rows.append(
+            {
+                "Campo atteso": col,
+                "Ricevuto da Airtable": "sì" if present and valorizzati else "NO",
+                "Record valorizzati": valorizzati,
+                "Esempio": esempio,
+            }
+        )
+    return pd.DataFrame(rows)
 
 
 if __name__ == "__main__":

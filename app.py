@@ -15,7 +15,7 @@ import plotly.io as pio
 import streamlit as st
 import streamlit.components.v1 as components
 
-from connection import ANALYSIS_COLS, FILTER_COLS, MISSING_LABEL, load_data
+from connection import ANALYSIS_COLS, FILTER_COLS, MISSING_LABEL, field_diagnostics, load_data
 
 # ===========================================================================
 # DESIGN SYSTEM
@@ -417,12 +417,12 @@ def show_metric_block(frame: pd.DataFrame, dim: str) -> None:
 
 
 tab_cat, tab_subcat, tab_tipo, tab_leader = st.tabs(
-    ["Categoria", "SubCategoria", "Tipo Offerta", "Offer Leader"]
+    ["Categoria", "Subcategoria", "Tipo Offerta", "Offer Leader"]
 )
 with tab_cat:
     show_metric_block(fdf, "Categoria")
 with tab_subcat:
-    show_metric_block(fdf, "SubCategoria")
+    show_metric_block(fdf, "Subcategoria")
 with tab_tipo:
     show_metric_block(fdf, "Tipo Offerta")
 with tab_leader:
@@ -727,23 +727,23 @@ with c_swin:
     )
 with c_sinfo:
     st.caption(
-        "Esempio: con finestra 3, una SubCategoria proposta a MAG viene segnalata se era "
-        "già in offerta a FEB, MAR o APR. Le prestazioni senza SubCategoria sono escluse."
+        "Esempio: con finestra 3, una subcategoria proposta a MAG viene segnalata se era "
+        "già in offerta a FEB, MAR o APR. Le prestazioni senza subcategoria sono escluse."
     )
 
 
 def subcat_repetitions(frame: pd.DataFrame, window: int) -> pd.DataFrame:
-    """Coppie (SubCategoria, mese) che ripetono la stessa SubCategoria di mesi precedenti."""
-    base = frame[(frame["SubCategoria"] != MISSING_LABEL) & frame["_mese_abs"].notna()]
+    """Coppie (subcategoria, mese) che ripetono la stessa subcategoria di mesi precedenti."""
+    base = frame[(frame["Subcategoria"] != MISSING_LABEL) & frame["_mese_abs"].notna()]
     if base.empty:
         return pd.DataFrame()
     per_mese = (
-        base.groupby(["SubCategoria", "Mese", "_mese_abs"])
+        base.groupby(["Subcategoria", "Mese", "_mese_abs"])
         .agg(SKU=("_record_id", "count"), Venduto=("Valore del venduto", "sum"))
         .reset_index()
     )
     rows = []
-    for subcat, grp in per_mese.groupby("SubCategoria"):
+    for subcat, grp in per_mese.groupby("Subcategoria"):
         grp = grp.sort_values("_mese_abs")
         for _, cur in grp.iterrows():
             prev = grp[
@@ -753,7 +753,7 @@ def subcat_repetitions(frame: pd.DataFrame, window: int) -> pd.DataFrame:
             if not prev.empty:
                 rows.append(
                     {
-                        "SubCategoria": subcat,
+                        "Subcategoria": subcat,
                         "Mese": cur["Mese"],
                         "SKU nel mese": int(cur["SKU"]),
                         "Già presente in": ", ".join(prev["Mese"].tolist()),
@@ -769,15 +769,15 @@ def subcat_repetitions(frame: pd.DataFrame, window: int) -> pd.DataFrame:
 
 
 rep = subcat_repetitions(df, subcat_window)
-n_subcat_note = int((df["SubCategoria"] == MISSING_LABEL).sum())
+n_subcat_note = int((df["Subcategoria"] == MISSING_LABEL).sum())
 if rep.empty:
     st.success(
-        f"Nessuna SubCategoria si ripete rispetto ai {subcat_window} mesi precedenti."
-        + (f" ({fmt_int(n_subcat_note)} prestazioni senza SubCategoria escluse dal controllo.)" if n_subcat_note else "")
+        f"Nessuna subcategoria si ripete rispetto ai {subcat_window} mesi precedenti."
+        + (f" ({fmt_int(n_subcat_note)} prestazioni senza subcategoria escluse dal controllo.)" if n_subcat_note else "")
     )
 else:
     st.markdown(
-        f'<div class="insight"><b>{fmt_int(rep["SubCategoria"].nunique())} subcategorie</b> '
+        f'<div class="insight"><b>{fmt_int(rep["Subcategoria"].nunique())} subcategorie</b> '
         f"si ripetono rispetto ai {subcat_window} mesi precedenti, "
         f"per un totale di {fmt_int(len(rep))} occorrenze mese-su-mese.</div>",
         unsafe_allow_html=True,
@@ -796,6 +796,55 @@ else:
         "Scarica report ripetizioni subcategorie",
         data=rep.to_csv(index=False).encode("utf-8"),
         file_name="ripetizioni_subcategorie.csv",
+        mime="text/csv",
+    )
+
+    # ------------------------------------------------------------------
+    # Prodotti coinvolti nelle subcategorie che si sovrappongono
+    # ------------------------------------------------------------------
+    st.markdown(
+        '<div class="section-sub" style="margin-top:14px;">'
+        "<b>Prodotti coinvolti</b> · le prestazioni delle subcategorie segnalate, "
+        "per verificare di quali articoli si tratta.</div>",
+        unsafe_allow_html=True,
+    )
+    subcat_coinvolte = sorted(rep["Subcategoria"].unique().tolist())
+    subcat_scelte = st.multiselect(
+        "Subcategorie da ispezionare",
+        options=subcat_coinvolte,
+        default=[],
+        placeholder="Tutte quelle segnalate",
+        key="subcat_inspect",
+    )
+    target = subcat_scelte or subcat_coinvolte
+    prod_cols = [
+        c for c in [
+            "Subcategoria", "Mese", "Nome Iniziativa", "Descrizione Prestazione",
+            "Categoria", "Tipo Offerta", "Offer Leader", "Prezzo Vendita",
+            "Valore del venduto",
+        ] if c in df.columns
+    ]
+    prodotti = (
+        df[df["Subcategoria"].isin(target)]
+        .sort_values(["Subcategoria", "_mese_order"])[prod_cols]
+    )
+    st.dataframe(
+        prodotti,
+        use_container_width=True,
+        hide_index=True,
+        column_config={
+            "Prezzo Vendita": st.column_config.NumberColumn(format="€ %.2f"),
+            "Valore del venduto": st.column_config.NumberColumn(format="€ %.0f"),
+        },
+    )
+    prodotti_tutti = (
+        df[df["Subcategoria"].isin(subcat_coinvolte)]
+        .sort_values(["Subcategoria", "_mese_order"])[prod_cols]
+    )
+    st.download_button(
+        f"Scarica CSV prodotti delle subcategorie sovrapposte ({fmt_int(len(prodotti_tutti))} prestazioni)",
+        data=prodotti_tutti.to_csv(index=False).encode("utf-8"),
+        file_name="prodotti_subcategorie_sovrapposte.csv",
         mime="text/csv",
     )
 
@@ -828,3 +877,12 @@ with st.expander(f"Elenco completo ({fmt_int(len(fdf))} prestazioni filtrate)"):
         file_name="fatti_draft_filtrato.csv",
         mime="text/csv",
     )
+
+with st.expander("Diagnostica campi Airtable"):
+    st.caption(
+        "Controllo di allineamento tra i nomi campo attesi dalla dashboard e quelli ricevuti da Airtable. "
+        "Se un campo risulta \u201cNO\u201d ma esiste in tabella, il nome in Airtable differisce da quello atteso: "
+        "correggilo in Airtable o segnalamelo. Dopo modifiche ai campi in Airtable, premi \u201cAggiorna dati\u201d "
+        "in alto per svuotare la cache."
+    )
+    st.dataframe(field_diagnostics(df), use_container_width=True, hide_index=True)

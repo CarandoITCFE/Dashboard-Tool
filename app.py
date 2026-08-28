@@ -270,28 +270,87 @@ def sorted_options(frame: pd.DataFrame, col: str) -> list[str]:
     return sorted(frame[col].dropna().unique().tolist())
 
 
+def cascaded_options(
+    frame: pd.DataFrame, col: str, all_cols: list[str], key_prefix: str
+) -> list[str]:
+    """Opzioni a cascata: il filtro `col` mostra solo i valori compatibili
+    con le selezioni correnti di tutti gli ALTRI filtri (cross-filtering)."""
+    sub = frame
+    for other in all_cols:
+        if other == col:
+            continue
+        chosen = st.session_state.get(f"{key_prefix}{other}", [])
+        if chosen:
+            sub = sub[sub[other].isin(chosen)]
+    return sorted_options(sub, col)
+
+
+def sanitize_selection(key: str, options: list[str]) -> None:
+    """Rimuove dalla selezione salvata i valori non più tra le opzioni,
+    per evitare errori del widget quando la cascata restringe le scelte."""
+    current = st.session_state.get(key, [])
+    valid = [v for v in current if v in options]
+    if valid != current:
+        st.session_state[key] = valid
+
+
+def _mark_last_filter(state_key: str, key: str) -> None:
+    """Callback: registra quale filtro è stato toccato per ultimo."""
+    st.session_state[state_key] = key
+
+
+def render_cascaded_filter(
+    frame: pd.DataFrame, name: str, all_cols: list[str],
+    key_prefix: str, last_key: str,
+) -> list[str]:
+    """Multiselect a cascata con priorità all'ultimo filtro modificato.
+
+    Regole:
+    - le opzioni sono i valori compatibili con gli ALTRI filtri;
+    - il filtro toccato per ultimo non viene mai sanificato (la sua selezione
+      è autorevole): sono gli altri ad adeguarsi, evitando che la nuova
+      selezione dell'utente venga cancellata da selezioni ormai stantie;
+    - la selezione corrente è sempre inclusa tra le opzioni, così il widget
+      non va mai in errore.
+    """
+    key = f"{key_prefix}{name}"
+    pure = cascaded_options(frame, name, all_cols, key_prefix)
+    if st.session_state.get(last_key) != key:
+        sanitize_selection(key, pure)
+    current = st.session_state.get(key, [])
+    options = pure + [v for v in current if v not in pure]
+    return st.multiselect(
+        name, options=options, placeholder="Tutti", key=key,
+        on_change=_mark_last_filter, args=(last_key, key),
+    )
+
+
 def _reset_filters() -> None:
     for name in FILTER_COLS:
         st.session_state[f"filtro_{name}"] = []
 
 
+# Inizializza lo stato dei filtri PRIMA di creare i widget (pattern canonico:
+# mai passare `default` a un widget con `key`, altrimenti in caso di opzioni
+# che cambiano — la cascata — il default può sovrascrivere lo stato)
+for _name in FILTER_COLS:
+    st.session_state.setdefault(f"filtro_{_name}", [])
+
 selections: dict[str, list[str]] = {}
 filterbar = st.container(key="filterbar")
 with filterbar:
-    st.markdown('<div class="filterbar-title">Filtri · selezione vuota = tutte le voci</div>', unsafe_allow_html=True)
+    st.markdown('<div class="filterbar-title">Filtri · selezione vuota = tutte le voci · le opzioni si adattano agli altri filtri</div>', unsafe_allow_html=True)
     row1 = st.columns(5)
     for st_col, name in zip(row1, FILTER_COLS[:5]):
         with st_col:
-            selections[name] = st.multiselect(
-                name, options=sorted_options(df, name), default=[],
-                placeholder="Tutti", key=f"filtro_{name}",
+            selections[name] = render_cascaded_filter(
+                df, name, FILTER_COLS, "filtro_", "_last_filter_top"
             )
     row2 = st.columns([1, 1, 1, 1, 1])
     for st_col, name in zip(row2[:4], FILTER_COLS[5:]):
         with st_col:
-            selections[name] = st.multiselect(
-                name, options=sorted_options(df, name), default=[],
-                placeholder="Tutti", key=f"filtro_{name}",
+            selections[name] = render_cascaded_filter(
+                df, name, FILTER_COLS, "filtro_", "_last_filter_top"
             )
     with row2[4]:
         st.markdown('<div style="height:18px"></div>', unsafe_allow_html=True)
@@ -431,107 +490,6 @@ with tab_leader:
 st.markdown("<br>", unsafe_allow_html=True)
 
 # ===========================================================================
-# MATRICE CATEGORIA × MESE (conteggio SKU)
-# ===========================================================================
-section(
-    "Matrice Categoria × Mese",
-    "Numero di SKU (prestazioni) per ogni combinazione: le celle più scure indicano più SKU, "
-    "il trattino indica assenza. La colonna \u201cMesi presenti\u201d mostra la copertura di ogni categoria.",
-)
-
-
-def category_month_matrix(frame: pd.DataFrame) -> pd.DataFrame:
-    """Tabella a doppia entrata: righe Categoria, colonne Mese, valori = n. SKU."""
-    mesi_ordinati = (
-        frame[["Mese", "_mese_order"]]
-        .drop_duplicates()
-        .sort_values("_mese_order")["Mese"]
-        .tolist()
-    )
-    pivot = frame.pivot_table(
-        index="Categoria",
-        columns="Mese",
-        values="_record_id",
-        aggfunc="count",
-        fill_value=0,
-    ).reindex(columns=mesi_ordinati, fill_value=0)
-
-    pivot["Mesi presenti"] = (pivot[mesi_ordinati] > 0).sum(axis=1)
-    pivot["Totale"] = pivot[mesi_ordinati].sum(axis=1)
-    pivot = pivot.sort_values("Totale", ascending=False)
-
-    totale_row = pivot[mesi_ordinati].sum().to_frame().T
-    totale_row.index = ["TOTALE"]
-    totale_row["Mesi presenti"] = (totale_row[mesi_ordinati] > 0).sum(axis=1)
-    totale_row["Totale"] = totale_row[mesi_ordinati].sum(axis=1)
-    return pd.concat([pivot, totale_row]), mesi_ordinati
-
-
-def style_matrix(matrix: pd.DataFrame, mesi: list[str]):
-    """Heatmap petrolio senza dipendenze extra: intensità proporzionale al valore."""
-    body = matrix.loc[matrix.index != "TOTALE", mesi]
-    vmax = max(int(body.to_numpy().max()), 1)
-
-    def cell_style(val, is_month_col: bool, is_total_row: bool):
-        if is_total_row:
-            return f"background-color: {INK}; color: white; font-weight: 700;"
-        if not is_month_col:
-            return f"background-color: {PAPER}; font-weight: 700;"
-        if val == 0:
-            return f"color: {BORDER};"
-        t = min(val / vmax, 1.0)
-        # interpolazione bianco -> petrolio (#155E63)
-        r = int(255 + (0x15 - 255) * t)
-        g = int(255 + (0x5E - 255) * t)
-        b = int(255 + (0x63 - 255) * t)
-        text = "white" if t > 0.55 else INK
-        return f"background-color: rgb({r},{g},{b}); color: {text}; font-weight: 600;"
-
-    def apply_styles(df_: pd.DataFrame) -> pd.DataFrame:
-        styles = pd.DataFrame("", index=df_.index, columns=df_.columns)
-        for row in df_.index:
-            for col in df_.columns:
-                styles.loc[row, col] = cell_style(
-                    df_.loc[row, col], col in mesi, row == "TOTALE"
-                )
-        return styles
-
-    return (
-        matrix.style.apply(apply_styles, axis=None)
-        .format(lambda v: "—" if v == 0 else f"{int(v)}")
-    )
-
-
-matrix, mesi_ordinati = category_month_matrix(fdf)
-st.dataframe(style_matrix(matrix, mesi_ordinati), use_container_width=True)
-
-n_cat = len(matrix) - 1
-sempre_presenti = matrix.loc[
-    (matrix.index != "TOTALE") & (matrix["Mesi presenti"] == len(mesi_ordinati))
-].index.tolist()
-if sempre_presenti:
-    st.markdown(
-        f'<div class="insight">Su {fmt_int(n_cat)} categorie, <b>{fmt_int(len(sempre_presenti))}</b> '
-        f"sono presenti in tutti i {fmt_int(len(mesi_ordinati))} mesi in vista: "
-        f"{', '.join(sempre_presenti)}.</div>",
-        unsafe_allow_html=True,
-    )
-else:
-    st.markdown(
-        f'<div class="insight">Nessuna delle {fmt_int(n_cat)} categorie è presente in tutti '
-        f"i {fmt_int(len(mesi_ordinati))} mesi in vista.</div>",
-        unsafe_allow_html=True,
-    )
-st.download_button(
-    "Scarica matrice Categoria × Mese",
-    data=matrix.to_csv().encode("utf-8"),
-    file_name="matrice_categoria_mese.csv",
-    mime="text/csv",
-)
-
-st.markdown("<br>", unsafe_allow_html=True)
-
-# ===========================================================================
 # ANALISI DIMENSIONALI
 # ===========================================================================
 section("Analisi per dimensione", "Composizione delle prestazioni e Valore del Venduto per le leve commerciali principali.")
@@ -604,13 +562,203 @@ for col_name, nice_title in ANALYSIS_TITLES.items():
 st.markdown("<br>", unsafe_allow_html=True)
 
 # ===========================================================================
+# DETTAGLIO
+# ===========================================================================
+section("Dettaglio prestazioni")
+with st.expander(f"Elenco completo ({fmt_int(len(fdf))} prestazioni filtrate)"):
+    detail_cols = [
+        "Nome Iniziativa", "Mese", "Tema", "Tipo Offerta", "Offer Leader",
+        "Settore", "Reparto", "Categoria", "Nazionale vs Global",
+        "Branded vs Unbranded", "Prezzo Vendita", "Fatturato", "Valore del venduto",
+    ]
+    detail_cols = [c for c in detail_cols if c in fdf.columns]
+    st.dataframe(
+        fdf[detail_cols],
+        use_container_width=True,
+        hide_index=True,
+        column_config={
+            "Prezzo Vendita": st.column_config.NumberColumn(format="€ %.2f"),
+            "Fatturato": st.column_config.NumberColumn("Fatturato Target", format="€ %.0f"),
+            "Valore del venduto": st.column_config.NumberColumn(format="€ %.0f"),
+        },
+    )
+    st.download_button(
+        "Scarica CSV filtrato",
+        data=fdf[detail_cols].to_csv(index=False).encode("utf-8"),
+        file_name="fatti_draft_filtrato.csv",
+        mime="text/csv",
+    )
+
+with st.expander("Diagnostica campi Airtable"):
+    st.caption(
+        "Controllo di allineamento tra i nomi campo attesi dalla dashboard e quelli ricevuti da Airtable. "
+        "Se un campo risulta \u201cNO\u201d ma esiste in tabella, il nome in Airtable differisce da quello atteso: "
+        "correggilo in Airtable o segnalamelo. Dopo modifiche ai campi in Airtable, premi \u201cAggiorna dati\u201d "
+        "in alto per svuotare la cache."
+    )
+    st.dataframe(field_diagnostics(df), use_container_width=True, hide_index=True)
+
+
+# ===========================================================================
+# AREA CONTROLLI · filtri dedicati e indipendenti da quelli in alto
+# ===========================================================================
+st.markdown("<br><br>", unsafe_allow_html=True)
+st.markdown(
+    """
+    <div class="brand-band">
+      <div>
+        <div class="brand-eyebrow">Verifiche · Pianificazione</div>
+        <div class="brand-title">Area controlli</div>
+      </div>
+      <div class="brand-meta">FILTRI DEDICATI · INDIPENDENTI DALLA DASHBOARD</div>
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
+
+CONTROL_FILTER_COLS = ["Mese", "Settore", "Reparto", "Categoria", "Subcategoria", "Offer Leader"]
+
+
+def _reset_control_filters() -> None:
+    for name in CONTROL_FILTER_COLS:
+        st.session_state[f"ctrl_filtro_{name}"] = []
+
+
+for _name in CONTROL_FILTER_COLS:
+    st.session_state.setdefault(f"ctrl_filtro_{_name}", [])
+
+ctrl_selections: dict[str, list[str]] = {}
+ctrl_cols = st.columns([1, 1, 1, 1, 1, 1, 0.8])
+for st_col, name in zip(ctrl_cols[:6], CONTROL_FILTER_COLS):
+    with st_col:
+        ctrl_selections[name] = render_cascaded_filter(
+            df, name, CONTROL_FILTER_COLS, "ctrl_filtro_", "_last_filter_ctrl"
+        )
+with ctrl_cols[6]:
+    st.markdown('<div style="height:18px"></div>', unsafe_allow_html=True)
+    st.button("✕ Azzera", on_click=_reset_control_filters, use_container_width=True, key="ctrl_reset")
+
+cdf = df.copy()
+for name, chosen in ctrl_selections.items():
+    if chosen:
+        cdf = cdf[cdf[name].isin(chosen)]
+
+if cdf.empty:
+    st.warning("Nessuna prestazione corrisponde ai filtri dell'area controlli.")
+    st.stop()  # l'area controlli è l'ultima sezione: fermarsi qui è sicuro
+
+st.markdown("<br>", unsafe_allow_html=True)
+
+# ===========================================================================
+# MATRICE CATEGORIA × MESE (conteggio SKU)
+# ===========================================================================
+section(
+    "Matrice Categoria × Mese",
+    "Numero di SKU (prestazioni) per ogni combinazione: le celle più scure indicano più SKU, "
+    "il trattino indica assenza. La colonna \u201cMesi presenti\u201d mostra la copertura di ogni categoria.",
+)
+
+
+def category_month_matrix(frame: pd.DataFrame) -> pd.DataFrame:
+    """Tabella a doppia entrata: righe Categoria, colonne Mese, valori = n. SKU."""
+    mesi_ordinati = (
+        frame[["Mese", "_mese_order"]]
+        .drop_duplicates()
+        .sort_values("_mese_order")["Mese"]
+        .tolist()
+    )
+    pivot = frame.pivot_table(
+        index="Categoria",
+        columns="Mese",
+        values="_record_id",
+        aggfunc="count",
+        fill_value=0,
+    ).reindex(columns=mesi_ordinati, fill_value=0)
+
+    pivot["Mesi presenti"] = (pivot[mesi_ordinati] > 0).sum(axis=1)
+    pivot["Totale"] = pivot[mesi_ordinati].sum(axis=1)
+    pivot = pivot.sort_values("Totale", ascending=False)
+
+    totale_row = pivot[mesi_ordinati].sum().to_frame().T
+    totale_row.index = ["TOTALE"]
+    totale_row["Mesi presenti"] = (totale_row[mesi_ordinati] > 0).sum(axis=1)
+    totale_row["Totale"] = totale_row[mesi_ordinati].sum(axis=1)
+    return pd.concat([pivot, totale_row]), mesi_ordinati
+
+
+def style_matrix(matrix: pd.DataFrame, mesi: list[str]):
+    """Heatmap petrolio senza dipendenze extra: intensità proporzionale al valore."""
+    body = matrix.loc[matrix.index != "TOTALE", mesi]
+    vmax = max(int(body.to_numpy().max()), 1)
+
+    def cell_style(val, is_month_col: bool, is_total_row: bool):
+        if is_total_row:
+            return f"background-color: {INK}; color: white; font-weight: 700;"
+        if not is_month_col:
+            return f"background-color: {PAPER}; font-weight: 700;"
+        if val == 0:
+            return f"color: {BORDER};"
+        t = min(val / vmax, 1.0)
+        # interpolazione bianco -> petrolio (#155E63)
+        r = int(255 + (0x15 - 255) * t)
+        g = int(255 + (0x5E - 255) * t)
+        b = int(255 + (0x63 - 255) * t)
+        text = "white" if t > 0.55 else INK
+        return f"background-color: rgb({r},{g},{b}); color: {text}; font-weight: 600;"
+
+    def apply_styles(df_: pd.DataFrame) -> pd.DataFrame:
+        styles = pd.DataFrame("", index=df_.index, columns=df_.columns)
+        for row in df_.index:
+            for col in df_.columns:
+                styles.loc[row, col] = cell_style(
+                    df_.loc[row, col], col in mesi, row == "TOTALE"
+                )
+        return styles
+
+    return (
+        matrix.style.apply(apply_styles, axis=None)
+        .format(lambda v: "—" if v == 0 else f"{int(v)}")
+    )
+
+
+matrix, mesi_ordinati = category_month_matrix(cdf)
+st.dataframe(style_matrix(matrix, mesi_ordinati), use_container_width=True)
+
+n_cat = len(matrix) - 1
+sempre_presenti = matrix.loc[
+    (matrix.index != "TOTALE") & (matrix["Mesi presenti"] == len(mesi_ordinati))
+].index.tolist()
+if sempre_presenti:
+    st.markdown(
+        f'<div class="insight">Su {fmt_int(n_cat)} categorie, <b>{fmt_int(len(sempre_presenti))}</b> '
+        f"sono presenti in tutti i {fmt_int(len(mesi_ordinati))} mesi in vista: "
+        f"{', '.join(sempre_presenti)}.</div>",
+        unsafe_allow_html=True,
+    )
+else:
+    st.markdown(
+        f'<div class="insight">Nessuna delle {fmt_int(n_cat)} categorie è presente in tutti '
+        f"i {fmt_int(len(mesi_ordinati))} mesi in vista.</div>",
+        unsafe_allow_html=True,
+    )
+st.download_button(
+    "Scarica matrice Categoria × Mese",
+    data=matrix.to_csv().encode("utf-8"),
+    file_name="matrice_categoria_mese.csv",
+    mime="text/csv",
+)
+
+st.markdown("<br>", unsafe_allow_html=True)
+
+
+# ===========================================================================
 # CONTROLLO SOVRAPPOSIZIONI (similarità semantica)
 # ===========================================================================
 section(
     "Controllo sovrapposizioni",
     "Rileva articoli uguali o simili proposti nei mesi precedenti "
     "(es. \u201cborraccia gatto\u201d vs \u201cborraccia sport\u201d, ma anche sinonimi). "
-    "Il confronto usa embeddings AI multilingua e considera l'intera tabella, non solo i record filtrati.",
+    "Il confronto usa embeddings AI multilingua e obbedisce ai filtri di quest'area, non a quelli in alto.",
 )
 
 c_win, c_thr, c_same, c_info = st.columns([1, 1, 0.9, 1.4], vertical_alignment="center")
@@ -654,7 +802,7 @@ def _compute_embeddings(texts: tuple[str, ...]):
 try:
     build_item_text, _, find_conflicts = _load_similarity_module()
 
-    sim_df = df.copy()
+    sim_df = cdf.copy()
     sim_df["_item_text"] = sim_df.apply(build_item_text, axis=1)
     embeddings = _compute_embeddings(tuple(sim_df["_item_text"].tolist()))
 
@@ -710,13 +858,14 @@ except Exception as exc:  # noqa: BLE001
 
 st.markdown("<br>", unsafe_allow_html=True)
 
+
 # ===========================================================================
 # RIPETIZIONE SUBCATEGORIE NEI MESI RECENTI
 # ===========================================================================
 section(
     "Ripetizione subcategorie",
     "Controllo esatto (senza AI): segnala le subcategorie proposte in un mese che erano già "
-    "presenti nei mesi immediatamente precedenti. Considera l'intera tabella, non i filtri attivi.",
+    "presenti nei mesi immediatamente precedenti. Obbedisce ai filtri di quest'area, non a quelli in alto.",
 )
 
 c_swin, c_sinfo = st.columns([1, 3], vertical_alignment="center")
@@ -768,8 +917,8 @@ def subcat_repetitions(frame: pd.DataFrame, window: int) -> pd.DataFrame:
     ).reset_index(drop=True)
 
 
-rep = subcat_repetitions(df, subcat_window)
-n_subcat_note = int((df["Subcategoria"] == MISSING_LABEL).sum())
+rep = subcat_repetitions(cdf, subcat_window)
+n_subcat_note = int((cdf["Subcategoria"] == MISSING_LABEL).sum())
 if rep.empty:
     st.success(
         f"Nessuna subcategoria si ripete rispetto ai {subcat_window} mesi precedenti."
@@ -809,10 +958,13 @@ else:
         unsafe_allow_html=True,
     )
     subcat_coinvolte = sorted(rep["Subcategoria"].unique().tolist())
+    st.session_state.setdefault("subcat_inspect", [])
+    st.session_state["subcat_inspect"] = [
+        v for v in st.session_state["subcat_inspect"] if v in subcat_coinvolte
+    ]
     subcat_scelte = st.multiselect(
         "Subcategorie da ispezionare",
         options=subcat_coinvolte,
-        default=[],
         placeholder="Tutte quelle segnalate",
         key="subcat_inspect",
     )
@@ -822,10 +974,10 @@ else:
             "Subcategoria", "Mese", "Nome Iniziativa", "Descrizione Prestazione",
             "Categoria", "Tipo Offerta", "Offer Leader", "Prezzo Vendita",
             "Valore del venduto",
-        ] if c in df.columns
+        ] if c in cdf.columns
     ]
     prodotti = (
-        df[df["Subcategoria"].isin(target)]
+        cdf[cdf["Subcategoria"].isin(target)]
         .sort_values(["Subcategoria", "_mese_order"])[prod_cols]
     )
     st.dataframe(
@@ -838,7 +990,7 @@ else:
         },
     )
     prodotti_tutti = (
-        df[df["Subcategoria"].isin(subcat_coinvolte)]
+        cdf[cdf["Subcategoria"].isin(subcat_coinvolte)]
         .sort_values(["Subcategoria", "_mese_order"])[prod_cols]
     )
     st.download_button(
@@ -849,40 +1001,3 @@ else:
     )
 
 st.markdown("<br>", unsafe_allow_html=True)
-
-# ===========================================================================
-# DETTAGLIO
-# ===========================================================================
-section("Dettaglio prestazioni")
-with st.expander(f"Elenco completo ({fmt_int(len(fdf))} prestazioni filtrate)"):
-    detail_cols = [
-        "Nome Iniziativa", "Mese", "Tema", "Tipo Offerta", "Offer Leader",
-        "Settore", "Reparto", "Categoria", "Nazionale vs Global",
-        "Branded vs Unbranded", "Prezzo Vendita", "Fatturato", "Valore del venduto",
-    ]
-    detail_cols = [c for c in detail_cols if c in fdf.columns]
-    st.dataframe(
-        fdf[detail_cols],
-        use_container_width=True,
-        hide_index=True,
-        column_config={
-            "Prezzo Vendita": st.column_config.NumberColumn(format="€ %.2f"),
-            "Fatturato": st.column_config.NumberColumn("Fatturato Target", format="€ %.0f"),
-            "Valore del venduto": st.column_config.NumberColumn(format="€ %.0f"),
-        },
-    )
-    st.download_button(
-        "Scarica CSV filtrato",
-        data=fdf[detail_cols].to_csv(index=False).encode("utf-8"),
-        file_name="fatti_draft_filtrato.csv",
-        mime="text/csv",
-    )
-
-with st.expander("Diagnostica campi Airtable"):
-    st.caption(
-        "Controllo di allineamento tra i nomi campo attesi dalla dashboard e quelli ricevuti da Airtable. "
-        "Se un campo risulta \u201cNO\u201d ma esiste in tabella, il nome in Airtable differisce da quello atteso: "
-        "correggilo in Airtable o segnalamelo. Dopo modifiche ai campi in Airtable, premi \u201cAggiorna dati\u201d "
-        "in alto per svuotare la cache."
-    )
-    st.dataframe(field_diagnostics(df), use_container_width=True, hide_index=True)

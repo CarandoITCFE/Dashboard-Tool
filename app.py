@@ -15,7 +15,14 @@ import plotly.io as pio
 import streamlit as st
 import streamlit.components.v1 as components
 
-from connection import ANALYSIS_COLS, FILTER_COLS, MISSING_LABEL, field_diagnostics, load_data
+from connection import (
+    ANALYSIS_COLS,
+    FILTER_COLS,
+    MISSING_LABEL,
+    field_diagnostics,
+    load_benchmark_raw,
+    load_data,
+)
 
 # ===========================================================================
 # DESIGN SYSTEM
@@ -421,6 +428,28 @@ st.markdown(
     + "</div>",
     unsafe_allow_html=True,
 )
+
+st.markdown("<br>", unsafe_allow_html=True)
+
+# ===========================================================================
+# FATTURATO 2027 · TABELLA OBIETTIVO PROGRAMMATO (pari pari)
+# ===========================================================================
+section("Obiettivo Programmato 2027")
+
+
+@st.cache_data(ttl=600, show_spinner="Caricamento tabella\u2026")
+def get_benchmark_raw() -> pd.DataFrame:
+    return load_benchmark_raw()
+
+
+try:
+    bench_raw = get_benchmark_raw()
+    if bench_raw.empty:
+        st.warning("La tabella Obiettivo Programmato 2027 non contiene record.")
+    else:
+        st.dataframe(bench_raw, use_container_width=True, hide_index=True)
+except Exception as exc:  # noqa: BLE001
+    st.info(f"Tabella non disponibile: {exc}")
 
 st.markdown("<br>", unsafe_allow_html=True)
 

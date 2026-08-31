@@ -23,6 +23,7 @@ load_dotenv()
 AIRTABLE_TOKEN = os.getenv("AIRTABLE_TOKEN")
 AIRTABLE_BASE_ID = os.getenv("AIRTABLE_BASE_ID")
 AIRTABLE_TABLE_ID = os.getenv("AIRTABLE_TABLE_ID")
+AIRTABLE_OBIETTIVO_TABLE_ID = os.getenv("AIRTABLE_OBIETTIVO_TABLE_ID")
 
 API_URL = f"https://api.airtable.com/v0/{AIRTABLE_BASE_ID}/{AIRTABLE_TABLE_ID}"
 
@@ -52,7 +53,7 @@ ANALYSIS_COLS = [
 ]
 
 # Altre dimensioni categoriche da pulire (gerarchia: Settore>Reparto>Categoria>Subcategoria)
-EXTRA_CATEGORICAL = ["Subcategoria"]
+EXTRA_CATEGORICAL = ["Subcategoria", "Natura offerta"]
 
 CURRENCY_COLS = ["Fatturato", "Prezzo Vendita"]
 PERCENT_COLS = ["Margine Obj"]
@@ -71,20 +72,22 @@ MISSING_LABEL = "Non specificato"
 # ---------------------------------------------------------------------------
 # Fetch da Airtable (con paginazione)
 # ---------------------------------------------------------------------------
-def fetch_records() -> list[dict]:
-    """Scarica tutti i record della tabella gestendo la paginazione."""
+def fetch_records(table_id: str | None = None) -> list[dict]:
+    """Scarica tutti i record di una tabella gestendo la paginazione.
+    Senza argomento usa la tabella principale (Fatti)."""
     if not all([AIRTABLE_TOKEN, AIRTABLE_BASE_ID, AIRTABLE_TABLE_ID]):
         raise EnvironmentError(
             "Variabili d'ambiente mancanti: controlla AIRTABLE_TOKEN, "
             "AIRTABLE_BASE_ID e AIRTABLE_TABLE_ID nel file .env"
         )
+    url = f"https://api.airtable.com/v0/{AIRTABLE_BASE_ID}/{table_id or AIRTABLE_TABLE_ID}"
 
     headers = {"Authorization": f"Bearer {AIRTABLE_TOKEN}"}
     records: list[dict] = []
     params: dict = {"pageSize": 100}
 
     while True:
-        resp = requests.get(API_URL, headers=headers, params=params, timeout=30)
+        resp = requests.get(url, headers=headers, params=params, timeout=30)
         resp.raise_for_status()
         payload = resp.json()
         records.extend(payload.get("records", []))
@@ -100,12 +103,18 @@ def fetch_records() -> list[dict]:
 # Pulizia dati
 # ---------------------------------------------------------------------------
 def _parse_currency(value) -> float | None:
-    """'€29.90' -> 29.90 ; gestisce anche numeri già puliti."""
+    """'€29.90' -> 29.90 ; '$42946462' -> 42946462.0 ; '1,234,567.89' -> 1234567.89."""
     if value is None or (isinstance(value, float) and pd.isna(value)):
         return None
     if isinstance(value, (int, float)):
         return float(value)
-    cleaned = re.sub(r"[^\d.,-]", "", str(value)).replace(",", ".")
+    cleaned = re.sub(r"[^\d.,-]", "", str(value))
+    if "," in cleaned and "." in cleaned:
+        cleaned = cleaned.replace(",", "")          # virgola = migliaia
+    elif cleaned.count(",") == 1 and len(cleaned.split(",")[-1]) <= 2:
+        cleaned = cleaned.replace(",", ".")         # virgola = decimali
+    else:
+        cleaned = cleaned.replace(",", "")
     try:
         return float(cleaned)
     except ValueError:
@@ -224,9 +233,90 @@ def load_data() -> pd.DataFrame:
     return records_to_dataframe(fetch_records())
 
 
+# ---------------------------------------------------------------------------
+# Benchmark: tabella "Obiettivo Programmato 2027"
+# ---------------------------------------------------------------------------
+_MESI_IT = {
+    "GEN": 1, "FEB": 2, "MAR": 3, "APR": 4, "MAG": 5, "GIU": 6,
+    "LUG": 7, "AGO": 8, "SET": 9, "OTT": 10, "NOV": 11, "DIC": 12,
+}
+_BENCH_COL_RE = re.compile(
+    r"^(GEN|FEB|MAR|APR|MAG|GIU|LUG|AGO|SET|OTT|NOV|DIC)\s+(\d{4})\s+(Obiettivo|Programmato)$",
+    re.IGNORECASE,
+)
+
+
+def load_benchmark_raw() -> pd.DataFrame:
+    """Restituisce la tabella benchmark PARI PARI com'è in Airtable:
+    una riga per Type, colonne '<MESE ANNO> Obiettivo' e '<MESE ANNO> Programmato'
+    in ordine cronologico."""
+    if not AIRTABLE_OBIETTIVO_TABLE_ID:
+        raise EnvironmentError(
+            "AIRTABLE_OBIETTIVO_TABLE_ID mancante nel file .env: aggiungi l'ID "
+            "della tabella 'Obiettivo Programmato 2027'."
+        )
+    records = fetch_records(AIRTABLE_OBIETTIVO_TABLE_ID)
+    rows = [{k: _flatten(v) for k, v in rec.get("fields", {}).items()} for rec in records]
+    df = pd.DataFrame(rows)
+    if df.empty:
+        return df
+
+    def _col_key(c: str):
+        m = _BENCH_COL_RE.match(str(c).strip())
+        if not m:
+            return (0, 0, 0)  # 'Type' e altre colonne in testa
+        return (1, int(m.group(2)) * 100 + _MESI_IT[m.group(1).upper()],
+                0 if m.group(3).capitalize() == "Obiettivo" else 1)
+
+    df = df[sorted(df.columns, key=_col_key)]
+    return df.reset_index(drop=True)
+
+
+def load_benchmark() -> pd.DataFrame:
+    """Scarica la tabella benchmark e la restituisce in formato lungo:
+    una riga per (Type, Mese) con colonne Obiettivo e Programmato in euro.
+    Richiede AIRTABLE_OBIETTIVO_TABLE_ID nel file .env."""
+    if not AIRTABLE_OBIETTIVO_TABLE_ID:
+        raise EnvironmentError(
+            "AIRTABLE_OBIETTIVO_TABLE_ID mancante nel file .env: aggiungi l'ID "
+            "della tabella 'Obiettivo Programmato 2027'."
+        )
+    records = fetch_records(AIRTABLE_OBIETTIVO_TABLE_ID)
+    rows = []
+    for rec in records:
+        fields = {k: _flatten(v) for k, v in rec.get("fields", {}).items()}
+        tipo = str(fields.get("Type", "")).strip()
+        if not tipo:
+            continue
+        per_mese: dict[str, dict] = {}
+        for col, val in fields.items():
+            m = _BENCH_COL_RE.match(str(col).strip())
+            if not m:
+                continue
+            mese = f"{m.group(1).upper()} {m.group(2)}"
+            kind = m.group(3).capitalize()
+            per_mese.setdefault(mese, {})[kind] = _parse_currency(val)
+        for mese, vals in per_mese.items():
+            rows.append(
+                {
+                    "Type": tipo,
+                    "Mese": mese,
+                    "Obiettivo": vals.get("Obiettivo"),
+                    "Programmato": vals.get("Programmato"),
+                }
+            )
+    bench = pd.DataFrame(rows)
+    if bench.empty:
+        return bench
+    nome, anno = zip(*[str(m).split() for m in bench["Mese"]])
+    bench["_mese_order"] = [int(a) * 100 + _MESI_IT[n] for n, a in zip(nome, anno)]
+    bench["_mese_abs"] = [int(a) * 12 + _MESI_IT[n] for n, a in zip(nome, anno)]
+    return bench.sort_values(["Type", "_mese_order"]).reset_index(drop=True)
+
+
 def field_diagnostics(df: pd.DataFrame) -> pd.DataFrame:
     """Per ogni colonna attesa: se è arrivata da Airtable e con quanti valori."""
-    expected = FILTER_COLS + ["Subcategoria"] + ANALYSIS_COLS
+    expected = FILTER_COLS + EXTRA_CATEGORICAL + ANALYSIS_COLS
     rows = []
     for col in expected:
         present = col in df.columns
